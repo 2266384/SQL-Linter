@@ -2,6 +2,9 @@
 // Import the module and reference it with the alias vscode in your code below
 import * as vscode from 'vscode';
 
+import { parseSql } from './parser/sqlParser';
+import { checkSelectStar } from './rules/selectStar';
+
 // This method is called when your extension is activated
 // Your extension is activated the very first time the command is executed
 export function activate(context: vscode.ExtensionContext) {
@@ -11,7 +14,15 @@ export function activate(context: vscode.ExtensionContext) {
 		'DCWW SQL Linter'
 	);
 
-	context.subscriptions.push(outputChannel);
+	// Create a diagnostics collection
+	const diagnostics = vscode.languages.createDiagnosticCollection(
+		'dcww-sql-linter'
+	);
+
+	context.subscriptions.push(
+		outputChannel,
+		diagnostics
+	);
 
 	// Use the console to output diagnostic information (console.log) and errors (console.error)
 	// This line of code will only be executed once when your extension is activated
@@ -19,9 +30,6 @@ export function activate(context: vscode.ExtensionContext) {
 		'DCWW SQL Linter activated'
 	);
 
-	// The command has been defined in the package.json file
-	// Now provide the implementation of the command with registerCommand
-	// The commandId parameter must match the command field in package.json
 
 	// Create a saveListener to check when a Text Document is saved
 	const saveListener = vscode.workspace.onDidSaveTextDocument(document => {
@@ -31,7 +39,10 @@ export function activate(context: vscode.ExtensionContext) {
 			outputChannel.appendLine(`SQL file saved: ${document.fileName}`);
 
 			// Call the custom function to lin the current document
-			lint(document, outputChannel);
+			lintFile(
+				document, 
+				outputChannel, 
+				diagnostics);
 		}
 	
 	});
@@ -41,16 +52,67 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 // Function to lint the document being saved
-function lint(
+function lintFile(
 	document: vscode.TextDocument,
-	outputChannel: vscode.OutputChannel
+	outputChannel: vscode.OutputChannel,
+	diagnostics: vscode.DiagnosticCollection
 ) {
 
 	const sql = document.getText();
 
-	outputChannel.appendLine(`Linting ${document.fileName}`);
-	outputChannel.appendLine(sql);
+	diagnostics.delete(document.uri);
+
+	//outputChannel.appendLine(`Linting ${document.fileName}`);
+
+	// Create the Abstract Syntax Tree so we can analyse the request easier
+	const ast = parseSql(sql);
+
+	if (!ast) {
+		outputChannel.appendLine(
+			'Unable to parse SQL'
+		);
+
+		return;
+	}
+
+	const violations = checkSelectStar(ast, sql);
+
+
+
+	// Convert violations into VSCode Diagnostics
+	const problems: vscode.Diagnostic[] = [];
+
+	// Map the LintViolations warning to vscode Diagnostic Severity Levels
+	const severityMap = {
+		error: vscode.DiagnosticSeverity.Error,
+		warning: vscode.DiagnosticSeverity.Warning,
+		information: vscode.DiagnosticSeverity.Information
+	};
+
+
+	for (const violation of violations) {
+		
+		const diagnostic = new vscode.Diagnostic(
+			new vscode.Range(
+				new vscode.Position(
+					violation.line,
+					violation.startCharacter),
+				new vscode.Position(
+					violation.line,
+					violation.endCharacter)
+			),
+			violation.message,
+			severityMap[violation.severity]
+		);
+
+		diagnostic.source = 'DCWW SQL Linter';
+
+		problems.push(diagnostic);
+	}
+
+	diagnostics.set(document.uri, problems);
 }
+
 
 
 // This method is called when your extension is deactivated
