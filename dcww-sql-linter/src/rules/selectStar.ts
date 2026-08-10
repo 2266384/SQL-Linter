@@ -1,33 +1,60 @@
-import { SelectAST } from "../types/ast";
+
+import { LintRule } from "./rule";
 import { LintViolation } from "../types/lintViolation";
-import { getSourceLocation } from "../utils/sourceLocation";
+import { 
+    findTokenPositions,
+    getSourceLocation 
+} from "../utils/sourceLocation";
 
 
-export function checkSelectStar(
-    ast: SelectAST,
-    sql: string
-): LintViolation[] {
 
-    const violations: LintViolation[] = [];
+export const checkSelectStar: LintRule = {
+    name: 'select-star',
+    appliesTo: ['select'],
+    check(
+        ast,
+        statementSql,
+        fullSql,
+        statementStartOffset
+    ): LintViolation[] {
 
-    if (
-        ast.type === 'select' &&
-        ast.columns?.some(
-            column =>
-                column.expr?.type === 'column_ref' &&
-                column.expr.column === '*'
-        )
-    ) {
+        const violations: LintViolation[] = [];
 
-        const position = sql.indexOf('*');
+        // ---------------------------------------------------------------------
+        // Only applies to SELECT statements
+        // ---------------------------------------------------------------------
+        if (ast.type !== 'select') {
+            return violations;
+        }
 
-        // Only push the violation if we have a position for the *
-        if (position !== -1) {
+
+        // ---------------------------------------------------------------------
+        // Check whether the AST actually contains SELECT *
+        // ---------------------------------------------------------------------
+        const hasSelectStar = ast.columns?.some(
+                column =>
+                    column.expr?.type === 'column_ref' &&
+                    column.expr.column === '*'
+        );
+
+        if (!hasSelectStar) {
+            return violations;
+        };
+
+        // ---------------------------------------------------------------------
+        // Find * characters in this statement.
+        // ---------------------------------------------------------------------
+        const positions = findTokenPositions(statementSql, '*');
+
+        for (const position of positions) {
+
+            const absolutePosition = 
+            statementStartOffset + position;
 
             const location = getSourceLocation(
-                sql,
-                position,
-                position + 1
+                fullSql,
+                absolutePosition,
+                absolutePosition + 1
             );
 
             violations.push({
@@ -36,7 +63,8 @@ export function checkSelectStar(
                 ...location
             });
         }
-    }
 
-    return violations;
-}
+        return violations;
+
+    }
+};

@@ -44874,42 +44874,183 @@ var vscode = __toESM(require("vscode"));
 // src/parser/sqlParser.ts
 var import_node_sql_parser = __toESM(require_node_sql_parser());
 var parser = new import_node_sql_parser.Parser();
-function parseSql(sql) {
+function parseSql(sql, outputChannel) {
   try {
-    return parser.astify(sql, {
+    const ast = parser.astify(sql, {
       database: "TransactSQL"
     });
+    const statements = Array.isArray(ast) ? ast : [ast];
+    const parsedStatements = [];
+    let searchOffset = 0;
+    let index = 0;
+    for (const statement of statements) {
+      index++;
+      const keyword = statement.type.toUpperCase();
+      const relativeOffset = sql.toUpperCase().indexOf(keyword, searchOffset);
+      if (relativeOffset === -1) {
+        outputChannel.appendLine(`Unable to locate ${keyword} statement`);
+        continue;
+      }
+      const startOffset = relativeOffset;
+      const semicolonOffset = sql.indexOf(";", startOffset);
+      const endOffset = semicolonOffset === -1 ? sql.length : semicolonOffset + 1;
+      parsedStatements.push({
+        ast: statement,
+        startOffset,
+        endOffset
+      });
+      searchOffset = endOffset;
+    }
+    return parsedStatements;
   } catch (error) {
+    outputChannel.appendLine(`SQL Parsing failed: ${String(error)}`);
     return null;
   }
 }
 
 // src/utils/sourceLocation.ts
-function getSourceLocation(sql, start, end) {
-  const beforeStart = sql.substring(0, start);
-  const line = beforeStart.split("\n").length - 1;
-  const lastNewLine = beforeStart.lastIndexOf("\n");
-  const startCharacter = start - lastNewLine - 1;
-  const endCharacter = startCharacter + (end - start);
+function scanSql(sql) {
+  const tokens = [];
+  let i = 0;
+  while (i < sql.length) {
+    if (sql[i] === "-" && sql[i + 1] === "-") {
+      i += 2;
+      while (i < sql.length && sql[i] !== "\n") {
+        i++;
+      }
+      continue;
+    }
+    if (sql[i] === "/" && sql[i + 1] === "*") {
+      i += 2;
+      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) {
+        i++;
+      }
+      if (i < sql.length) {
+        i += 2;
+      }
+      continue;
+    }
+    if (sql[i] === "'") {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (sql[i] === '"') {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === '"' && sql[i + 1] === '"') {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (sql[i] === "[") {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === "]" && sql[i + 1] === "]") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "]") {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (/[A-Za-z_]/.test(sql[i])) {
+      const start = i;
+      i++;
+      while (i < sql.length && /[A-Za-z0-9_$]/.test(sql[i])) {
+        i++;
+      }
+      tokens.push({
+        start,
+        end: i,
+        value: sql.substring(start, i)
+      });
+      continue;
+    }
+    i++;
+  }
+  return tokens;
+}
+function findTokenPositions(sql, token) {
+  const positions = [];
+  const tokens = scanSql(sql);
+  const searchToken = token.toUpperCase();
+  for (const sqlToken of tokens) {
+    if (sqlToken.value.toUpperCase() === searchToken) {
+      positions.push(sqlToken.start);
+    }
+  }
+  return positions;
+}
+function getPosition(sql, offset) {
+  let line = 0;
+  let character = 0;
+  for (let i = 0; i < offset; i++) {
+    if (sql[i] === "\n") {
+      line++;
+      character = 0;
+    } else {
+      character++;
+    }
+  }
   return {
     line,
-    startCharacter,
-    endCharacter
+    character
+  };
+}
+function getSourceLocation(sql, startOffset, endOffset) {
+  const start = getPosition(sql, startOffset);
+  const end = getPosition(sql, endOffset);
+  return {
+    start,
+    end
   };
 }
 
 // src/rules/selectStar.ts
-function checkSelectStar(ast, sql) {
-  const violations = [];
-  if (ast.type === "select" && ast.columns?.some(
-    (column) => column.expr?.type === "column_ref" && column.expr.column === "*"
-  )) {
-    const position = sql.indexOf("*");
-    if (position !== -1) {
+var checkSelectStar = {
+  name: "select-star",
+  appliesTo: ["select"],
+  check(ast, statementSql, fullSql, statementStartOffset) {
+    const violations = [];
+    if (ast.type !== "select") {
+      return violations;
+    }
+    const hasSelectStar = ast.columns?.some(
+      (column) => column.expr?.type === "column_ref" && column.expr.column === "*"
+    );
+    if (!hasSelectStar) {
+      return violations;
+    }
+    ;
+    const positions = findTokenPositions(statementSql, "*");
+    for (const position of positions) {
+      const absolutePosition = statementStartOffset + position;
       const location = getSourceLocation(
-        sql,
-        position,
-        position + 1
+        fullSql,
+        absolutePosition,
+        absolutePosition + 1
       );
       violations.push({
         message: "Avoid SELECT * Specify columns explicitly",
@@ -44917,6 +45058,63 @@ function checkSelectStar(ast, sql) {
         ...location
       });
     }
+    return violations;
+  }
+};
+
+// src/rules/updateWithoutWhere.ts
+var updateWithoutWhere = {
+  name: "update-without-where",
+  appliesTo: ["update"],
+  check(ast, statementSql, fullSql, statementStartOffset) {
+    const violations = [];
+    if (ast.type !== "update" || ast.where !== null) {
+      return violations;
+    }
+    const positions = findTokenPositions(
+      statementSql,
+      "UPDATE"
+    );
+    if (positions.length === 0) {
+      return violations;
+    }
+    const relativePosition = positions[0];
+    const absolutePosition = statementStartOffset + relativePosition;
+    const location = getSourceLocation(
+      fullSql,
+      absolutePosition,
+      absolutePosition + "UPDATE".length
+    );
+    violations.push({
+      message: "UPDATE without WHERE",
+      severity: "warning",
+      ...location
+    });
+    return violations;
+  }
+};
+
+// src/rules/runRules.ts
+var rules = [
+  checkSelectStar,
+  updateWithoutWhere
+];
+function runRules(ast, sql, fullSql, statementStartOffset, outputChannel) {
+  const violations = [];
+  const statementSql = sql;
+  outputChannel.appendLine(`Statement SQL:
+${statementSql}`);
+  for (const rule of rules) {
+    if (!rule.appliesTo.includes(ast.type)) {
+      continue;
+    }
+    const ruleViolations = rule.check(
+      ast,
+      statementSql,
+      fullSql,
+      statementStartOffset
+    );
+    violations.push(...ruleViolations);
   }
   return violations;
 }
@@ -44938,7 +45136,6 @@ function activate(context) {
   );
   const saveListener = vscode.workspace.onDidSaveTextDocument((document) => {
     if (document.languageId === "sql") {
-      outputChannel.appendLine(`SQL file saved: ${document.fileName}`);
       lintFile(
         document,
         outputChannel,
@@ -44951,39 +45148,63 @@ function activate(context) {
 function lintFile(document, outputChannel, diagnostics) {
   const sql = document.getText();
   diagnostics.delete(document.uri);
-  const ast = parseSql(sql);
-  if (!ast) {
-    outputChannel.appendLine(
-      "Unable to parse SQL"
-    );
+  const statements = parseSql(sql, outputChannel);
+  if (!statements) {
+    outputChannel.appendLine("Unable to parse SQL");
     return;
   }
-  const violations = checkSelectStar(ast, sql);
-  const problems = [];
+  outputChannel.appendLine(`Found ${statements.length} SQL statement(s)`);
+  const violations = [];
+  for (const [index, statement] of statements.entries()) {
+    const statementNumber = index + 1;
+    outputChannel.appendLine(
+      `Running rules for statement ${statementNumber}: ${statement.ast.type}`
+    );
+    const statementSql = sql.substring(
+      statement.startOffset,
+      statement.endOffset
+    );
+    const statementViolations = runRules(
+      statement.ast,
+      statementSql,
+      sql,
+      statement.startOffset,
+      outputChannel
+    );
+    outputChannel.appendLine(
+      `Statement ${statementNumber} produced ${statementViolations.length} violation(s)`
+    );
+    violations.push(...statementViolations);
+  }
   const severityMap = {
     error: vscode.DiagnosticSeverity.Error,
     warning: vscode.DiagnosticSeverity.Warning,
     information: vscode.DiagnosticSeverity.Information
   };
-  for (const violation of violations) {
-    const diagnostic = new vscode.Diagnostic(
-      new vscode.Range(
-        new vscode.Position(
-          violation.line,
-          violation.startCharacter
+  const problems = violations.map(
+    (violation) => {
+      const diagnostic = new vscode.Diagnostic(
+        new vscode.Range(
+          new vscode.Position(
+            violation.start.line,
+            violation.start.character
+          ),
+          new vscode.Position(
+            violation.end.line,
+            violation.end.character
+          )
         ),
-        new vscode.Position(
-          violation.line,
-          violation.endCharacter
-        )
-      ),
-      violation.message,
-      severityMap[violation.severity]
-    );
-    diagnostic.source = "DCWW SQL Linter";
-    problems.push(diagnostic);
-  }
-  diagnostics.set(document.uri, problems);
+        violation.message,
+        severityMap[violation.severity]
+      );
+      diagnostic.source = "DCWW SQL Linter";
+      return diagnostic;
+    }
+  );
+  diagnostics.set(
+    document.uri,
+    problems
+  );
 }
 function deactivate() {
 }

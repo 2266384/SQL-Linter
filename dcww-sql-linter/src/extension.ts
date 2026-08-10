@@ -3,7 +3,9 @@
 import * as vscode from 'vscode';
 
 import { parseSql } from './parser/sqlParser';
-import { checkSelectStar } from './rules/selectStar';
+import { runRules } from './rules/runRules';
+import { LintViolation } from './types/lintViolation';
+
 
 // This method is called when your extension is activated
 // Your extension is activated the very first time the command is executed
@@ -36,9 +38,9 @@ export function activate(context: vscode.ExtensionContext) {
 		
 		// Only trigger if the language is sql
 		if (document.languageId === 'sql') {
-			outputChannel.appendLine(`SQL file saved: ${document.fileName}`);
+			//outputChannel.appendLine(`SQL file saved: ${document.fileName}`);
 
-			// Call the custom function to lin the current document
+			// Call the custom function to lint the current document
 			lintFile(
 				document, 
 				outputChannel, 
@@ -58,31 +60,72 @@ function lintFile(
 	diagnostics: vscode.DiagnosticCollection
 ) {
 
+	// Convert everything to uppercase for comparison
 	const sql = document.getText();
 
 	diagnostics.delete(document.uri);
 
-	//outputChannel.appendLine(`Linting ${document.fileName}`);
+	// -------------------------------------------------------------------------
+	// Parse SQL
+	// -------------------------------------------------------------------------
+	const statements = parseSql(sql, outputChannel);
 
-	// Create the Abstract Syntax Tree so we can analyse the request easier
-	const ast = parseSql(sql);
-
-	if (!ast) {
-		outputChannel.appendLine(
-			'Unable to parse SQL'
-		);
-
+	if (!statements) {
+		outputChannel.appendLine('Unable to parse SQL');
 		return;
 	}
 
-	const violations = checkSelectStar(ast, sql);
+	//outputChannel.appendLine(JSON.stringify(statements, null, 2));
 
+	outputChannel.appendLine(`Found ${statements.length} SQL statement(s)`);
 
+	// -------------------------------------------------------------------------
+	// Run all rules against every statement
+	// -------------------------------------------------------------------------
+	const violations: LintViolation[] = [];
 
-	// Convert violations into VSCode Diagnostics
-	const problems: vscode.Diagnostic[] = [];
+	for (const [index, statement] of statements.entries()) {
 
-	// Map the LintViolations warning to vscode Diagnostic Severity Levels
+		const statementNumber = index + 1;
+
+		outputChannel.appendLine(
+			`Running rules for statement ${statementNumber}: ${statement.ast.type}`
+		);
+
+		const statementSql = sql.substring(
+			statement.startOffset,
+			statement.endOffset
+		);
+
+		/*
+		outputChannel.appendLine(
+			`Statement SQL:\n${statementSql}`
+		);
+
+		outputChannel.appendLine(
+			`Statement ${index + 1} offsets: ${statement.startOffset} - ${statement.endOffset}`
+		);
+		*/
+
+		const statementViolations = runRules(
+			statement.ast,
+			statementSql,
+			sql,
+			statement.startOffset,
+			outputChannel
+		);
+
+		outputChannel.appendLine(
+			`Statement ${statementNumber} produced ${statementViolations.length} violation(s)`
+		);
+		
+
+		violations.push(...statementViolations);
+	}
+
+	// -------------------------------------------------------------------------
+	// Convert LintViolations into VS Code diagnostics
+	// -------------------------------------------------------------------------
 	const severityMap = {
 		error: vscode.DiagnosticSeverity.Error,
 		warning: vscode.DiagnosticSeverity.Warning,
@@ -90,30 +133,40 @@ function lintFile(
 	};
 
 
-	for (const violation of violations) {
+	const problems: vscode.Diagnostic[] = violations.map(
+		violation => {
 		
-		const diagnostic = new vscode.Diagnostic(
-			new vscode.Range(
-				new vscode.Position(
-					violation.line,
-					violation.startCharacter),
-				new vscode.Position(
-					violation.line,
-					violation.endCharacter)
-			),
-			violation.message,
-			severityMap[violation.severity]
-		);
+			const diagnostic = new vscode.Diagnostic(
+				new vscode.Range(
+					new vscode.Position(
+						violation.start.line,
+						violation.start.character
+					),
+					new vscode.Position(
+						violation.end.line,
+						violation.end.character
+					),
+				),
+				violation.message,
+				severityMap[violation.severity]
+			);
 
-		diagnostic.source = 'DCWW SQL Linter';
+			diagnostic.source = 'DCWW SQL Linter';
 
-		problems.push(diagnostic);
-	}
+			return diagnostic;
+		}
+	);
 
-	diagnostics.set(document.uri, problems);
+
+	// -------------------------------------------------------------------------
+	// Publish diagnostics
+	// -------------------------------------------------------------------------
+	diagnostics.set(
+		document.uri, 
+		problems
+	);
+
 }
-
-
 
 // This method is called when your extension is deactivated
 export function deactivate() {}
